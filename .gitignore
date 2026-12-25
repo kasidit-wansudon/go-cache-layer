@@ -1,4 +1,4 @@
 /bin/
 *.exe
 *.test
-vendor/
+*.out
