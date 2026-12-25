@@ -1,109 +1,169 @@
 # go-cache-layer
 
-Multi-tier cache abstraction for Go. L1 (in-memory) → L2 (Redis) → L3 (DB loader) with singleflight stampede protection and Prometheus metrics.
-
-[![Go Version](https://img.shields.io/badge/Go-1.21+-blue)](https://golang.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-
-## Features
-
-- Multi-tier: L1 memory → L2 Redis → L3 DB fallback
-- Read-through and write-through patterns
-- TTL strategies: fixed, sliding, random jitter
-- Cache stampede protection via singleflight
-- Tag-based invalidation
-- Prometheus metrics: hit/miss ratio, eviction count
-- Generics: typed `Get[T]` / `Set[T]`
-
-## Architecture
+Read-through caching for Go in two tiers: the memory of the process, then Redis,
+then your loader. The point of this package is not the lookup, which is easy, but
+getting rid of old values, which is not.
 
 ```
-Get(key)
-  ├── L1 (memory) → HIT → return
-  ├── L2 (Redis)  → HIT → populate L1 → return
-  └── L3 (loader) → load from DB → populate L1+L2 → return
+Get(key) ── L1 memory ── L2 Redis ── L3 loader (once, for all who wait)
 ```
 
-## Installation
+## The race it is about
+
+```
+instance A   miss ── reads old row ─────────────────────── stores old row
+instance B               writes new row ── deletes key
+```
+
+With a plain `GET`/`SET`, the old row is now cached, and nothing will remove it
+until it expires. Here a miss hands out a *lease*. Deleting a key, a tag or
+everything voids the leases concerned, and Redis refuses to store a value without
+a valid one. So:
+
+- a value read before an invalidation is never stored in Redis after it;
+- once `Delete`, `DeleteByTag`, `Flush` or `Set` has returned without an error,
+  the same `Cache` never returns an older value;
+- other instances are told over pub/sub. Until the message arrives they may still
+  answer from their memory or from a load that was already running.
+
+Write to the source first and invalidate afterwards.
+
+## Install
+
+Needs Go 1.26 or newer. The Redis tier was tested with Redis 8.2.
 
 ```bash
 go get github.com/kasidit-wansudon/go-cache-layer
 ```
 
-## Quick Start
+## Quick start
 
 ```go
-cache := cachelayer.New(
-    cachelayer.WithMemory(1000),
-    cachelayer.WithRedis(redisClient),
-    cachelayer.WithLoader(func(ctx context.Context, key string) (any, error) {
-        return db.FindUser(ctx, key)
-    }),
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	cachelayer "github.com/kasidit-wansudon/go-cache-layer"
+	"github.com/redis/go-redis/v9"
 )
 
-// Get (auto-fills from loader on miss)
-user, err := cachelayer.Get[User](ctx, cache, "user:123",
-    cachelayer.TTL(5*time.Minute),
-)
+type User struct{ Name string }
 
-// Set manually
-cachelayer.Set(ctx, cache, "user:123", user, cachelayer.TTL(5*time.Minute))
+func main() {
+	cache := cachelayer.New(
+		cachelayer.WithMemory(1000), // values
+		cachelayer.WithRedis(redis.NewClient(&redis.Options{Addr: "localhost:6379"})),
+		cachelayer.WithLoader(func(ctx context.Context, key string) (any, error) {
+			return User{Name: "Ann"}, nil // ask your database here
+		}),
+	)
+	defer cache.Close()
+	ctx := context.Background()
 
-// Delete
-cache.Delete(ctx, "user:123")
+	user, err := cachelayer.Get[User](ctx, cache, "user:123",
+		cachelayer.TTL(5*time.Minute), cachelayer.WithTags("users"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(user.Name)
 
-// Delete by tag
-cache.DeleteByTag(ctx, "user")
+	// After changing the row:
+	if err := cache.Delete(ctx, "user:123"); err != nil {
+		log.Fatal(err)
+	}
+	// Or everything with a tag:
+	if err := cache.DeleteByTag(ctx, "users"); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
-## TTL Strategies
+Every tier is optional. To watch two instances share and invalidate values, no
+Redis needed:
 
-```go
-cachelayer.TTL(5 * time.Minute)                    // Fixed
-cachelayer.SlidingTTL(5*time.Minute, 30*time.Minute) // Sliding (reset on access)
-cachelayer.TTLWithJitter(5*time.Minute, 0.2)        // ±20% jitter
+```bash
+go run ./examples/basic
 ```
 
-## API Reference
+## Expiry
 
-| Method | Description |
-|--------|-------------|
-| `Get[T](ctx, cache, key, ...opts)` | Get with type assertion |
-| `Set(ctx, cache, key, val, ...opts)` | Set value |
-| `Delete(ctx, key)` | Invalidate key |
-| `DeleteByTag(ctx, tag)` | Invalidate all keys with tag |
-| `Stats()` | Get hit/miss counters |
-| `Flush(ctx)` | Clear all tiers |
+| option of `Get` and `Set` | the value goes |
+|---|---|
+| `TTL(5*time.Minute)` | after 5 minutes |
+| `TTLWithJitter(5*time.Minute, 0.2)` | after 4 to 6 minutes, so that not everything expires together |
+| `SlidingTTL(5*time.Minute, time.Hour)` | when nobody read it for 5 minutes, after an hour at the latest |
+| none | when it is invalidated or pushed out |
 
-## Prometheus Metrics
+With Redis, values with a sliding expiry are not kept in process memory: reads
+there would not prolong them for the others.
 
-| Metric | Type | Labels |
-|--------|------|--------|
-| `cache_hits_total` | Counter | tier (l1/l2/l3) |
-| `cache_misses_total` | Counter | tier |
-| `cache_evictions_total` | Counter | tier |
-| `cache_latency_seconds` | Histogram | tier, operation |
+A loader reports a missing row with `cachelayer.ErrNotFound`. Such answers are
+only cached with `WithNotFoundTTL`.
 
-## Project Structure
+## How it works
 
+**Leases and versions.** Each tag has a random version string in Redis, and each
+value remembers the versions of its tags. `DeleteByTag` deletes one version, and
+all values that carry it are void, whether there are ten or a million. A version
+that Redis evicts for lack of memory has the same effect, so losing one is safe.
+Checking and storing happen in one Lua script.
+
+**One load.** Concurrent `Get`s of a key in one process share a load. It goes on
+as long as somebody waits for it, and its context is cancelled when the last
+caller has given up. Several instances may each load a key at the same time.
+
+**When Redis is down,** `Get` uses memory and the loader, and reports the failure
+to `WithErrorHandler`. `Delete`, `DeleteByTag`, `Flush` and `Set` return an error,
+because other instances may still have the old value. Without a connection no
+invalidations arrive, so an instance clears its memory when it is connected
+again, and until then keeps no value for longer than `WithMemoryTTL` (default: a
+minute). Set short timeouts on the Redis client; `Get` waits for them.
+
+## Metrics
+
+`cache.Stats()` returns the counters. `WithMetrics(prometheus.DefaultRegisterer)`
+exports them:
+
+| | labels |
+|---|---|
+| `cache_hits_total`, `cache_misses_total` | `tier`: l1, l2, l3 |
+| `cache_errors_total` | `tier`: l2, l3 |
+| `cache_evictions_total` | `tier`: l1 |
+| `cache_shared_total`, `cache_entries` | |
+| `cache_latency_seconds` | `tier`: l2, l3; `operation` |
+
+## Limits
+
+- One Redis server. Not Redis Cluster: the scripts use keys that would lie on
+  different nodes. A failover to a replica (not tested) can lose the last writes,
+  and with them an invalidation.
+- `Set` stores what you give it. If you read a row yourself and then `Set` it, you
+  have the race from above again; let the loader do it.
+- A load that takes longer than five minutes is not stored.
+- Values are kept encoded (JSON, or your `WithCodec`), also in memory. Each caller
+  gets its own copy, and pays for decoding it.
+- Memory is limited by the number of values, not by their size.
+- Values voided by a tag use memory in Redis until they expire or are read, so
+  give tagged values a TTL.
+
+## Tests
+
+```bash
+go test -race ./...
+REDIS_ADDR=127.0.0.1:6379 go test -race ./...   # against a real Redis
 ```
-go-cache-layer/
-├── cache.go            # Cache interface + New()
-├── memory.go           # L1: sync.Map + ristretto option
-├── redis.go            # L2: Redis adapter
-├── loader.go           # L3: loader function wrapper
-├── singleflight.go     # Stampede protection
-├── ttl.go              # TTL strategy implementations
-├── tags.go             # Tag-based invalidation
-├── metrics.go          # Prometheus integration
-└── generics.go         # Typed Get[T]/Set[T]
-```
 
-## Related Projects
-
-- [llm-gateway](https://github.com/kasidit-wansudon/llm-gateway) — response caching
-- [go-config-vault](https://github.com/kasidit-wansudon/go-config-vault) — config caching
+By default the tests start [miniredis](https://github.com/alicebob/miniredis), an
+in-memory server that speaks the Redis protocol. Tests of expiry, outage and
+reconnection always use it. The rest was also run against Redis 8.2. One of them
+lets several caches write, invalidate and read concurrently, and fails when an
+old value shows up where the promises above rule it out; others lose the message
+or the connection on purpose.
 
 ## License
 
-MIT
+[MIT](LICENSE)
