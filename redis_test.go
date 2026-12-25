@@ -386,6 +386,17 @@ func TestLostVersionInvalidatesValues(t *testing.T) {
 	}
 }
 
+func TestReadingAVoidedValueFreesItsMemory(t *testing.T) {
+	client := server(t)
+	c := process(t, client)
+	must(t, Set(t.Context(), c, "k", "v", WithTags("tag")))
+	must(t, c.DeleteByTag(t.Context(), "tag"))
+	wantMissing(t, c, "k")
+	if n := client.Exists(t.Context(), testPrefix(t)+":v:k").Val(); n != 0 {
+		t.Error("the voided value is still in Redis")
+	}
+}
+
 type gobCodec struct{}
 
 func (gobCodec) Marshal(v any) ([]byte, error) {
