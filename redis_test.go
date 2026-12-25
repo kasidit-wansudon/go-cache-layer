@@ -480,6 +480,29 @@ func TestRedisOutage(t *testing.T) {
 	})
 }
 
+// A loader that ignores its context comes back when the caller has long gone. That
+// must not look like an outage of Redis.
+func TestImpatientCallerIsNotARedisError(t *testing.T) {
+	var reported atomic.Int32
+	returned := make(chan struct{})
+	c := process(t, server(t), WithErrorHandler(func(error) { reported.Add(1) }),
+		WithLoader(func(ctx context.Context, _ string) (any, error) {
+			<-ctx.Done()
+			defer close(returned)
+			return "v", nil
+		}))
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := Get[string](ctx, c, "k"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Get = %v", err)
+	}
+	<-returned
+	time.Sleep(50 * time.Millisecond) // for the attempt to store it
+	if s := c.Stats(); s.Errors != 0 || reported.Load() != 0 {
+		t.Errorf("%d errors reported, stats = %+v", reported.Load(), s)
+	}
+}
+
 // A connection can die without a sound, for example in a firewall.
 func TestSilentConnectionIsReplaced(t *testing.T) {
 	const quiet = 50 * time.Millisecond

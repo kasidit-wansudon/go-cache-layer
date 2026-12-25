@@ -258,6 +258,11 @@ func TestJitterStaysInItsRange(t *testing.T) {
 	if low < 48*time.Second || low > 49*time.Second || high > 72*time.Second || high < 71*time.Second {
 		t.Errorf("TTLs between %v and %v, want about 48s to 72s", low, high)
 	}
+	for range 100 {
+		if p, _ := newPolicy([]SetOption{TTLWithJitter(1, 0.9)}); p.ttl < 1 {
+			t.Fatal("a very short TTL became none at all")
+		}
+	}
 	for _, bad := range []SetOption{TTL(-1), TTLWithJitter(1, 1), TTLWithJitter(1, -0.1), SlidingTTL(1, -1)} {
 		if err := Set(t.Context(), New(WithMemory(1)), "k", 1, bad); err == nil {
 			t.Error("a senseless TTL was accepted")

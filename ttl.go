@@ -54,8 +54,9 @@ func newPolicy(opts []SetOption) (policy, error) {
 	if !(p.jitter >= 0 && p.jitter < 1) {
 		return p, errors.New("cachelayer: jitter must be at least 0 and less than 1")
 	}
-	if p.jitter > 0 {
-		p.ttl = time.Duration(float64(p.ttl) * (1 + p.jitter*(2*rand.Float64()-1)))
+	if p.jitter > 0 && p.ttl > 0 {
+		// At least 1, because 0 would mean for ever.
+		p.ttl = max(time.Duration(float64(p.ttl)*(1+p.jitter*(2*rand.Float64()-1))), 1)
 	}
 	if p.idle > 0 && p.limit > 0 {
 		p.idle = min(p.idle, p.limit)

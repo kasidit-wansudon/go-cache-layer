@@ -27,7 +27,8 @@ var ErrNotFound = errors.New("cachelayer: not found")
 // context of the first caller, and is cancelled when no caller waits any more.
 type Loader func(ctx context.Context, key string) (any, error)
 
-// Codec turns values into bytes and back. Unmarshal must not keep the slice.
+// Codec turns values into bytes and back. The cache keeps the slice that Marshal
+// returns, so it must not be part of the value; Unmarshal must not keep the slice.
 type Codec interface {
 	Marshal(v any) ([]byte, error)
 	Unmarshal(data []byte, v any) error
@@ -335,9 +336,12 @@ func (c *Cache) fetch(ctx context.Context, key string, opts []SetOption) (e entr
 		stop := c.metrics.time(tierL2, "set")
 		stored, err := c.redis.store(ctx, e, p, lease)
 		stop()
-		if err != nil {
+		switch {
+		case ctx.Err() != nil:
+			return e, false, ctx.Err() // nobody waits any more; not a fault of Redis
+		case err != nil:
 			c.redisFailed(err)
-		} else {
+		default:
 			keep = stored
 		}
 	}

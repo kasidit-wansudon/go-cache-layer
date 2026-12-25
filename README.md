@@ -143,7 +143,7 @@ exports them:
   and with them an invalidation.
 - `Set` stores what you give it. If you read a row yourself and then `Set` it, you
   have the race from above again; let the loader do it.
-- A load that takes longer than five minutes is not stored.
+- With Redis, a load that takes longer than five minutes is not stored.
 - Values are kept encoded (JSON, or your `WithCodec`), also in memory. Each caller
   gets its own copy, and pays for decoding it.
 - Memory is limited by the number of values, not by their size.
